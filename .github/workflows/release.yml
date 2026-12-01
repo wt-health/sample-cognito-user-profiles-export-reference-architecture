@@ -1,0 +1,182 @@
+name: Release
+
+# Publishing a GitHub Release with a tag like v1.0.19 (targeting disable-mfa-requirement)
+# builds the solution, uploads it to the regional S3 buckets and opens a PR in each consumer repo (see update-consumers).
+# To re-run for an existing tag, use "Run workflow" and pick the tag under "Use workflow from".
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  AWS_ROLE_ARN: arn:aws:iam::310573220341:role/github-cognito-backup-release
+  PRIMARY_REGION: ap-southeast-2
+  SECONDARY_REGION: ap-southeast-4
+  DIST_OUTPUT_BUCKET: webtools-health-aws-solutions
+  SOLUTION_NAME: cognito-user-profiles-export-reference-architecture
+  RELEASE_BRANCH: disable-mfa-requirement
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+
+    steps:
+      - name: Resolve version from tag
+        id: version
+        run: |
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "::error::Must run on a tag like v1.0.19 (got $GITHUB_REF)."
+            exit 1
+          fi
+          TAG="${GITHUB_REF#refs/tags/}"
+          VERSION="${TAG#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag $TAG is not of the form vX.Y.Z."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check tag is on the release branch
+        run: |
+          if ! git merge-base --is-ancestor HEAD "origin/$RELEASE_BRANCH"; then
+            echo "::error::Tag ${{ steps.version.outputs.tag }} is not on $RELEASE_BRANCH."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Audit production dependencies
+        run: |
+          for pkg in utils custom-resources workflow-common workflow-export workflow-import; do
+            echo "== $pkg"
+            (cd "source/$pkg" && npm audit --omit=dev)
+          done
+
+      - name: Run unit tests
+        working-directory: deployment
+        run: bash -e ./run-unit-tests.sh
+
+      - name: Build
+        working-directory: deployment
+        run: bash -e ./build-s3-dist.sh "$DIST_OUTPUT_BUCKET" "$SOLUTION_NAME" "${{ steps.version.outputs.version }}"
+
+      - name: Warn if the build changed lockfiles
+        run: |
+          if ! git diff --quiet -- 'source/*/package-lock.json'; then
+            echo "::warning::npm install changed a package-lock.json during the build; the zips may not match the tagged lockfiles."
+            git diff --stat -- 'source/*/package-lock.json'
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.PRIMARY_REGION }}
+
+      - name: Check version is not already uploaded
+        run: |
+          PREFIX="$SOLUTION_NAME/${{ steps.version.outputs.version }}/"
+          for REGION in "$PRIMARY_REGION" "$SECONDARY_REGION"; do
+            COUNT=$(aws s3api list-objects-v2 \
+              --bucket "$DIST_OUTPUT_BUCKET-$REGION" --region "$REGION" \
+              --prefix "$PREFIX" --max-keys 1 --no-paginate \
+              --query KeyCount --output text)
+            if [[ "$COUNT" != "0" ]]; then
+              echo "::error::s3://$DIST_OUTPUT_BUCKET-$REGION/$PREFIX already exists. Bump the version; reusing it would not update the Lambdas."
+              exit 1
+            fi
+          done
+
+      - name: Upload to S3
+        run: |
+          PREFIX="$SOLUTION_NAME/${{ steps.version.outputs.version }}/"
+          for REGION in "$PRIMARY_REGION" "$SECONDARY_REGION"; do
+            aws s3 cp deployment/regional-s3-assets/ \
+              "s3://$DIST_OUTPUT_BUCKET-$REGION/$PREFIX" \
+              --recursive --region "$REGION"
+          done
+
+      - name: Attach build to the GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ steps.version.outputs.tag }}" deployment/regional-s3-assets/* --clobber
+
+      - name: Keep template for consumer PRs
+        uses: actions/upload-artifact@v4
+        with:
+          name: template
+          path: deployment/regional-s3-assets/${{ env.SOLUTION_NAME }}.template
+          if-no-files-found: error
+
+  update-consumers:
+    needs: release
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repo: wt-health/centrik-admin
+            path: infra/cdk/lib/components/cognito/nested/cognito-user-profiles-export-reference-architecture.template
+          - repo: wt-health/maestro-admin
+            path: infra/cdk/lib/components/cognito/nested/cognito-user-profiles-export-reference-architecture.template
+
+    steps:
+      - name: Download template
+        uses: actions/download-artifact@v4
+        with:
+          name: template
+          path: build
+
+      - name: Open PR in ${{ matrix.repo }}
+        env:
+          GH_TOKEN: ${{ secrets.ACTIONS_PAT }}
+          TAG: ${{ needs.release.outputs.tag }}
+          REPO: ${{ matrix.repo }}
+          TEMPLATE_PATH: ${{ matrix.path }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::notice::ACTIONS_PAT is not set; skipping $REPO. Copy the template manually."
+            exit 0
+          fi
+
+          BRANCH="infra/cognito-backup-$TAG"
+          gh auth setup-git
+          gh repo clone "$REPO" consumer -- --depth 1
+          cd consumer
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          cp "$GITHUB_WORKSPACE/build/$SOLUTION_NAME.template" "$TEMPLATE_PATH"
+          git add "$TEMPLATE_PATH"
+          if git diff --cached --quiet; then
+            echo "::notice::Template unchanged in $REPO; no PR needed."
+            exit 0
+          fi
+          git commit -m "infra: update Cognito backup solution to $TAG"
+          git push origin "$BRANCH"
+          gh pr create \
+            --repo "$REPO" \
+            --head "$BRANCH" \
+            --title "infra: update Cognito backup solution to $TAG" \
+            --body "Updates the nested Cognito user profiles export template to [$TAG](${{ github.server_url }}/${{ github.repository }}/releases/tag/$TAG). Lambda code is already uploaded to S3 in $PRIMARY_REGION and $SECONDARY_REGION."

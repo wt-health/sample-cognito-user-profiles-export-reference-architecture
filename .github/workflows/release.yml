@@ -183,14 +183,19 @@ jobs:
           FAILED=0
 
           for ((i = 0; i < COUNT; i++)); do
-            REPO=$(jq -r ".[$i].repo" <<<"$CONSUMER_REPOS")
-            TEMPLATE_PATH=$(jq -r ".[$i].path" <<<"$CONSUMER_REPOS")
             echo "::group::Consumer $((i + 1)) of $COUNT"
             set +e
             (
               set -e
+              # jq -e fails on a missing or null key instead of printing "null".
+              REPO=$(jq -er ".[$i].repo" <<<"$CONSUMER_REPOS")
+              TEMPLATE_PATH=$(jq -er ".[$i].path" <<<"$CONSUMER_REPOS")
               gh repo clone "$REPO" "consumer-$i" -- --depth 1
               cd "consumer-$i"
+              if [[ ! -f "$TEMPLATE_PATH" ]]; then
+                echo "Template path not found in the consumer repo; check CONSUMER_REPOS."
+                exit 1
+              fi
               git checkout -b "$BRANCH"
               cp "$TEMPLATE" "$TEMPLATE_PATH"
               git add "$TEMPLATE_PATH"

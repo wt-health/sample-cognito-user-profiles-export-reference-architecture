@@ -15,6 +15,7 @@ Webtools fork of the AWS sample "Cognito User Profiles Export Reference Architec
 - Daily export schedule is `cron(0 13 * * ? *)` (overnight NZT) in `deployment/stack-set-template.yaml`.
 - `uuid` replaced with `crypto.randomUUID`.
 - Lambda runtime `nodejs24.x` in both templates (search `Runtime:`; some lines have two spaces after the colon).
+- `.github/workflows/release.yml`: release-driven build, S3 upload and consumer template PRs (see Deployment).
 - `update-and-audit.sh` plus `.github/workflows/update-dependencies.yml`, which runs on the 1st and 15th, updates packages within their semver ranges, runs tests and opens a PR against `disable-mfa-requirement`. It does not do major version bumps.
 
 ## Layout
@@ -51,16 +52,18 @@ cd deployment && ./build-s3-dist.sh webtools-health-aws-solutions cognito-user-p
 
 ## Deployment
 
-Documented in Confluence: https://webtoolsnz.atlassian.net/wiki/spaces/PAX/pages/2584051714/Updating+Cognito+Backup+Solution
+Releases are automated by `.github/workflows/release.yml`. Publishing a GitHub Release with a `vX.Y.Z` tag on `disable-mfa-requirement` is the deployment trigger:
 
-Summary:
+1. Checks the tag format and that the tag commit is on `disable-mfa-requirement`.
+2. Runs `npm audit --omit=dev` per package, `run-unit-tests.sh` and `build-s3-dist.sh` with `VERSION` = tag without the `v` (`v1.0.19` → `1.0.19`).
+3. Assumes the `github-cognito-backup-release` role in the Shared-Webtools AWS account via GitHub OIDC. Its trust policy only accepts this repo on `refs/tags/v*`; it can only `PutObject`/`ListBucket` under the solution prefix.
+4. Fails if `s3://webtools-health-aws-solutions-<region>/cognito-user-profiles-export-reference-architecture/<VERSION>/` already exists. Never reuse a version: CloudFormation only updates the Lambdas when the S3 key changes.
+5. Uploads `deployment/regional-s3-assets/` to the `ap-southeast-2` and `ap-southeast-4` buckets and attaches the files to the GitHub Release.
+6. The `update-consumers` matrix job opens an `infra:` PR (branch `infra/cognito-backup-<tag>`) in each consumer repo (`wt-health/centrik-admin`, `wt-health/maestro-admin`) replacing `infra/cdk/lib/components/cognito/nested/cognito-user-profiles-export-reference-architecture.template`. It uses the `ACTIONS_PAT` secret and skips with a notice if it is missing. To add a consumer, add a `repo`/`path` entry to the matrix.
 
-1. Run unit tests.
-2. `REGION=ap-southeast-2`, `SECONDARY_REGION=ap-southeast-4`, `DIST_OUTPUT_BUCKET=webtools-health-aws-solutions`, `SOLUTION_NAME=cognito-user-profiles-export-reference-architecture`, `VERSION` = last deployed version + 1 (the doc's example is 1.0.18; confirm the latest in S3).
-3. Build, then upload `deployment/regional-s3-assets/` to `s3://$DIST_OUTPUT_BUCKET-$REGION/$SOLUTION_NAME/$VERSION/` and the same path in the secondary region bucket. Buckets live in the Shared-Webtools AWS account.
-4. Copy `deployment/regional-s3-assets/cognito-user-profiles-export-reference-architecture.template` into `wt-health/centrik-admin` at `infra/cdk/lib/components/cognito/nested/cognito-user-profiles-export-reference-architecture.template`, then deploy centrik-admin.
+Merging and deploying the consumer PRs is done in those repos by a person. To re-run a release, use "Run workflow" and select the tag; a consumer PR branch that already exists must be deleted first.
 
-Uploading to S3 and deploying are done by a person with Shared-Webtools credentials; do not run them unless asked.
+Do not publish releases, push `v*` tags, upload to S3 or deploy unless asked. The previous manual process is in Confluence: https://webtoolsnz.atlassian.net/wiki/spaces/PAX/pages/2584051714/Updating+Cognito+Backup+Solution
 
 ## Known upstream quirks
 

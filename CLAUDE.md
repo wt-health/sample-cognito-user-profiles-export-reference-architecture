@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Webtools fork of the AWS sample "Cognito User Profiles Export Reference Architecture". It backs up Cognito user pools (users, groups, memberships) to a DynamoDB global table and can restore them into a new pool in a secondary region. Used by Centrik.
+Webtools fork of the AWS sample "Cognito User Profiles Export Reference Architecture". It backs up Cognito user pools (users, groups, memberships) to a DynamoDB global table and can restore them into a new pool in a secondary region.
 
 ## Branches
 
@@ -56,10 +56,18 @@ Releases are automated by `.github/workflows/release.yml`. Publishing a GitHub R
 
 1. Checks the tag format and that the tag commit is on `disable-mfa-requirement`.
 2. Runs `npm audit --omit=dev` per package, `run-unit-tests.sh` and `build-s3-dist.sh` with `VERSION` = tag without the `v` (`v1.0.19` → `1.0.19`).
-3. Assumes the `github-cognito-backup-release` role in the Shared-Webtools AWS account via GitHub OIDC. Its trust policy only accepts this repo on `refs/tags/v*`; it can only `PutObject`/`ListBucket` under the solution prefix.
+3. Assumes an IAM role in the Shared-Webtools AWS account via GitHub OIDC. Its trust policy only accepts this repo on `refs/tags/v*`; it can only `PutObject`/`ListBucket` under the solution prefix.
 4. Fails if `s3://webtools-health-aws-solutions-<region>/cognito-user-profiles-export-reference-architecture/<VERSION>/` already exists. Never reuse a version: CloudFormation only updates the Lambdas when the S3 key changes.
 5. Uploads `deployment/regional-s3-assets/` to the `ap-southeast-2` and `ap-southeast-4` buckets and attaches the files to the GitHub Release.
-6. The `update-consumers` matrix job opens an `infra:` PR (branch `infra/cognito-backup-<tag>`) in each consumer repo (`wt-health/centrik-admin`, `wt-health/maestro-admin`) replacing `infra/cdk/lib/components/cognito/nested/cognito-user-profiles-export-reference-architecture.template`. It uses the `ACTIONS_PAT` secret and skips with a notice if it is missing. To add a consumer, add a `repo`/`path` entry to the matrix.
+6. The `update-consumers` job opens an `infra:` PR (branch `infra/cognito-backup-<tag>`) in each consumer repo, replacing that repo's copy of the nested template. One failing repo does not stop the others.
+
+This repo is public, including its Actions logs. Keep the role ARN (it contains the AWS account ID) and the names of the private consumer repos out of tracked files, PR descriptions and logs. They are repo secrets, which are masked in logs:
+
+- `AWS_RELEASE_ROLE_ARN`: the role from step 3.
+- `CONSUMER_REPOS`: JSON list, `[{"repo": "owner/name", "path": "path/to/cognito-user-profiles-export-reference-architecture.template"}]`. Add an entry to add a consumer.
+- `ACTIONS_PAT`: token with Contents and Pull requests write on the consumer repos.
+
+If `ACTIONS_PAT` or `CONSUMER_REPOS` is missing, consumer PRs are skipped with a notice. Do not turn `update-consumers` back into a matrix: matrix values are not masked.
 
 Merging and deploying the consumer PRs is done in those repos by a person. To re-run a release, use "Run workflow" and select the tag; a consumer PR branch that already exists must be deleted first.
 

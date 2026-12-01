@@ -3,6 +3,12 @@ name: Release
 # Publishing a GitHub Release with a tag like v1.0.19 (targeting disable-mfa-requirement)
 # builds the solution, uploads it to the regional S3 buckets and opens a PR in each consumer repo (see update-consumers).
 # To re-run for an existing tag, use "Run workflow" and pick the tag under "Use workflow from".
+#
+# This repo is public, so its Actions logs are public. Values that should not be visible
+# are repo secrets (masked in logs), not variables:
+#   AWS_RELEASE_ROLE_ARN  IAM role assumed via OIDC to upload to S3
+#   CONSUMER_REPOS        JSON list of repos to update: [{"repo": "owner/name", "path": "path/to/file.template"}]
+#   ACTIONS_PAT           token with Contents and Pull requests write on the consumer repos
 
 on:
   release:
@@ -18,7 +24,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  AWS_ROLE_ARN: arn:aws:iam::310573220341:role/github-cognito-backup-release
   PRIMARY_REGION: ap-southeast-2
   SECONDARY_REGION: ap-southeast-4
   DIST_OUTPUT_BUCKET: webtools-health-aws-solutions
@@ -87,11 +92,21 @@ jobs:
             git diff --stat -- 'source/*/package-lock.json'
           fi
 
+      - name: Check AWS role secret
+        env:
+          AWS_RELEASE_ROLE_ARN: ${{ secrets.AWS_RELEASE_ROLE_ARN }}
+        run: |
+          if [[ -z "$AWS_RELEASE_ROLE_ARN" ]]; then
+            echo "::error::AWS_RELEASE_ROLE_ARN secret is not set."
+            exit 1
+          fi
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v5
         with:
-          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_RELEASE_ROLE_ARN }}
           aws-region: ${{ env.PRIMARY_REGION }}
+          mask-aws-account-id: true
 
       - name: Check version is not already uploaded
         run: |
@@ -130,16 +145,9 @@ jobs:
           if-no-files-found: error
 
   update-consumers:
+    # A single step instead of a matrix: matrix values are shown unmasked in job names and logs.
     needs: release
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - repo: wt-health/centrik-admin
-            path: infra/cdk/lib/components/cognito/nested/cognito-user-profiles-export-reference-architecture.template
-          - repo: wt-health/maestro-admin
-            path: infra/cdk/lib/components/cognito/nested/cognito-user-profiles-export-reference-architecture.template
 
     steps:
       - name: Download template
@@ -148,35 +156,63 @@ jobs:
           name: template
           path: build
 
-      - name: Open PR in ${{ matrix.repo }}
+      - name: Open PRs in consumer repos
         env:
           GH_TOKEN: ${{ secrets.ACTIONS_PAT }}
+          CONSUMER_REPOS: ${{ secrets.CONSUMER_REPOS }}
           TAG: ${{ needs.release.outputs.tag }}
-          REPO: ${{ matrix.repo }}
-          TEMPLATE_PATH: ${{ matrix.path }}
         run: |
-          if [[ -z "$GH_TOKEN" ]]; then
-            echo "::notice::ACTIONS_PAT is not set; skipping $REPO. Copy the template manually."
+          if [[ -z "$GH_TOKEN" || -z "$CONSUMER_REPOS" ]]; then
+            echo "::notice::ACTIONS_PAT or CONSUMER_REPOS is not set; skipping consumer PRs. Copy the template manually."
             exit 0
           fi
 
-          BRANCH="infra/cognito-backup-$TAG"
+          COUNT=$(jq length <<<"$CONSUMER_REPOS")
+          for ((i = 0; i < COUNT; i++)); do
+            REPO=$(jq -r ".[$i].repo" <<<"$CONSUMER_REPOS")
+            echo "::add-mask::$REPO"
+            echo "::add-mask::${REPO#*/}"
+          done
+
           gh auth setup-git
-          gh repo clone "$REPO" consumer -- --depth 1
-          cd consumer
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$BRANCH"
-          cp "$GITHUB_WORKSPACE/build/$SOLUTION_NAME.template" "$TEMPLATE_PATH"
-          git add "$TEMPLATE_PATH"
-          if git diff --cached --quiet; then
-            echo "::notice::Template unchanged in $REPO; no PR needed."
-            exit 0
-          fi
-          git commit -m "infra: update Cognito backup solution to $TAG"
-          git push origin "$BRANCH"
-          gh pr create \
-            --repo "$REPO" \
-            --head "$BRANCH" \
-            --title "infra: update Cognito backup solution to $TAG" \
-            --body "Updates the nested Cognito user profiles export template to [$TAG](${{ github.server_url }}/${{ github.repository }}/releases/tag/$TAG). Lambda code is already uploaded to S3 in $PRIMARY_REGION and $SECONDARY_REGION."
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+          BRANCH="infra/cognito-backup-$TAG"
+          TEMPLATE="$GITHUB_WORKSPACE/build/$SOLUTION_NAME.template"
+          FAILED=0
+
+          for ((i = 0; i < COUNT; i++)); do
+            REPO=$(jq -r ".[$i].repo" <<<"$CONSUMER_REPOS")
+            TEMPLATE_PATH=$(jq -r ".[$i].path" <<<"$CONSUMER_REPOS")
+            echo "::group::Consumer $((i + 1)) of $COUNT"
+            set +e
+            (
+              set -e
+              gh repo clone "$REPO" "consumer-$i" -- --depth 1
+              cd "consumer-$i"
+              git checkout -b "$BRANCH"
+              cp "$TEMPLATE" "$TEMPLATE_PATH"
+              git add "$TEMPLATE_PATH"
+              if git diff --cached --quiet; then
+                echo "Template unchanged; no PR needed."
+                exit 0
+              fi
+              git commit -m "infra: update Cognito backup solution to $TAG"
+              git push origin "$BRANCH"
+              gh pr create \
+                --repo "$REPO" \
+                --head "$BRANCH" \
+                --title "infra: update Cognito backup solution to $TAG" \
+                --body "Updates the nested Cognito user profiles export template to [$TAG](${{ github.server_url }}/${{ github.repository }}/releases/tag/$TAG). Lambda code is already uploaded to S3 in $PRIMARY_REGION and $SECONDARY_REGION."
+            )
+            RC=$?
+            set -e
+            echo "::endgroup::"
+            if [[ $RC -ne 0 ]]; then
+              echo "::error::Consumer $((i + 1)) of $COUNT failed."
+              FAILED=1
+            fi
+          done
+
+          exit $FAILED
